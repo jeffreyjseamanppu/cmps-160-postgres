@@ -1,0 +1,150 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PostgreSQL | Triggers and Events</title><style>body{font:17px/1.65 system-ui,sans-serif;color:#243343;background:#f4f6f8;margin:0}main{max-width:960px;margin:auto;background:white;padding:36px}header{background:#173650;color:white;padding:32px;border-radius:8px}h1{font-size:36px;line-height:1.15;margin:10px 0}h2{color:#173650;border-bottom:2px solid #dce6ed;padding-bottom:8px;margin-top:36px}h3{color:#245675}pre{background:#edf2f6;border-left:4px solid #397b9b;padding:18px;overflow:auto;font-size:14px;line-height:1.5}code{font-family:Consolas,monospace}a{color:#175d85}aside{background:#eef5f8;padding:16px;border-left:4px solid #397b9b}table{border-collapse:collapse;width:100%}th,td{border:1px solid #cbd5df;padding:10px;text-align:left;vertical-align:top}th{background:#173650;color:white}nav a{display:inline-block;margin:8px 14px 0 0} @media(max-width:600px){main{padding:16px}header{padding:20px}h1{font-size:28px}} @media print{body{background:white}main{padding:0}pre{white-space:pre-wrap}h2,h3{break-after:avoid}}</style></head><body><main><header><div>DATABASE MANAGEMENT • WEEKLY LEARNING MODULE</div><h1>PostgreSQL Triggers and Events</h1><p>Automating database behavior with PL/pgSQL</p></header><nav aria-label="Module contents"><a href="#objectives">Objectives</a><a href="#resources">Resources</a><a href="#lesson">Lesson</a><a href="#events">Events</a><a href="#lab">Lab</a><a href="#assignment">Assignment</a><a href="#discussion">Discussion</a></nav>
+<h2>Module overview</h2><p>In previous lessons, we used stored procedures and functions to encapsulate database logic. This week, we explore how PostgreSQL can execute logic automatically in response to changes. Imagine a winery that needs to track inventory changes, prevent invalid stock levels and record when its database structure changes. Triggers can perform these tasks regardless of which application initiates the change.</p><p><strong>Prerequisites:</strong> SQL INSERT, UPDATE and DELETE, primary keys, transactions and introductory PL/pgSQL. Use a practice database in pgAdmin 4, not a production database.</p>
+<h2 id="objectives">Learning objectives</h2><p>By the end of this module, students will be able to:</p><ul><li>Explain the relationship between a trigger, a trigger function and a triggering event.</li><li>Distinguish BEFORE, AFTER and INSTEAD OF triggers and row-level versus statement-level execution.</li><li>Use OLD, NEW and TG_OP in PL/pgSQL trigger functions.</li><li>Create, test and troubleshoot triggers for validation, timestamps and auditing.</li><li>Differentiate data manipulation triggers, DDL event triggers and scheduled jobs.</li><li>Evaluate when constraints or application logic are preferable to triggers.</li></ul>
+<h2 id="resources">Learning resources</h2><ul><li><a href="https://www.postgresql.org/docs/current/triggers.html">PostgreSQL: Overview of trigger behavior</a> — timing and execution.</li><li><a href="https://www.postgresql.org/docs/current/sql-createtrigger.html">CREATE TRIGGER reference</a> — syntax and conditions.</li><li><a href="https://www.postgresql.org/docs/current/plpgsql-trigger.html">PL/pgSQL trigger functions</a> — special variables and return values.</li><li><a href="https://www.postgresql.org/docs/current/event-triggers.html">PostgreSQL event triggers</a> — database-level DDL events.</li><li><a href="https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html">pgAdmin Query Tool</a> — executing and testing SQL.</li><li><a href="https://github.com/citusdata/pg_cron">pg_cron documentation</a> — optional job scheduling extension.</li></ul>
+<h2 id="lesson">Lesson 1: Understanding triggers</h2><p>A trigger is a database object that automatically invokes a trigger function when a specified event occurs. Unlike a procedure invoked with CALL, a PostgreSQL trigger function is declared with RETURNS trigger and is attached to a table or view using CREATE TRIGGER.</p><aside><strong>Execution flow:</strong> SQL statement → matching trigger → trigger function → validation or side effect → statement completes or fails.</aside><h3>Trigger timing</h3><table><thead><tr><th>Timing</th><th>Purpose</th><th>Example</th></tr></thead><tbody><tr><td>BEFORE</td><td>Validate or modify a row before writing it.</td><td>Set an updated timestamp.</td></tr><tr><td>AFTER</td><td>Respond to a completed row or statement operation, within the same transaction.</td><td>Insert an audit record.</td></tr><tr><td>INSTEAD OF</td><td>Replace an operation on a view; row-level only.</td><td>Route a view update to underlying tables.</td></tr></tbody></table><h3>Trigger events and execution frequency</h3><p>INSERT, UPDATE and DELETE support row-level or statement-level triggers on ordinary tables. TRUNCATE supports statement-level triggers only. FOR EACH ROW executes once per affected row; FOR EACH STATEMENT executes once per statement, even if no rows are affected. A statement updating 100 rows can therefore invoke a row trigger 100 times and a statement trigger once.</p><h3>Special variables</h3><table><tr><th>Variable</th><th>Meaning</th></tr><tr><td>NEW</td><td>New row for INSERT or UPDATE row triggers.</td></tr><tr><td>OLD</td><td>Previous row for UPDATE or DELETE row triggers.</td></tr><tr><td>TG_OP</td><td>Operation name: INSERT, UPDATE, DELETE or TRUNCATE.</td></tr><tr><td>TG_TABLE_NAME</td><td>Name of the triggering table.</td></tr></table><p>OLD is unavailable for INSERT; NEW is unavailable for DELETE. Neither supplies a row in statement-level triggers. A BEFORE row trigger normally returns NEW for INSERT/UPDATE or OLD for DELETE; returning NULL skips the row. AFTER trigger return values are ignored.</p>
+<h2>Lesson 2: Practical SQL examples</h2><h3>Example 1 — Create the practice tables</h3><p>Run the following once in a fresh practice database. Execute the examples in order.</p><pre><code>CREATE TABLE wines (
+    wine_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    wine_name text NOT NULL,
+    stock integer NOT NULL CHECK (stock &gt;= 0),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE inventory_audit (
+    audit_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    wine_id integer NOT NULL,
+    old_stock integer,
+    new_stock integer,
+    operation text NOT NULL,
+    changed_by text NOT NULL DEFAULT current_user,
+    changed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+INSERT INTO wines (wine_name, stock)
+VALUES ('Merlot', 60), ('Riesling', 40);</code></pre>
+<h3>Example 2 — BEFORE UPDATE: automatically maintain timestamps</h3><pre><code>CREATE OR REPLACE FUNCTION set_wine_timestamp()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.updated_at := clock_timestamp();
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER wine_timestamp
+BEFORE UPDATE ON wines
+FOR EACH ROW
+EXECUTE FUNCTION set_wine_timestamp();
+
+UPDATE wines SET stock = 55 WHERE wine_id = 1;
+SELECT * FROM wines;</code></pre><p>The trigger changes NEW before the row is stored. Merlot now has 55 bottles and an updated timestamp.</p>
+<h3>Example 3 — AFTER UPDATE: record inventory changes</h3><pre><code>CREATE OR REPLACE FUNCTION audit_stock_change()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO inventory_audit
+        (wine_id, old_stock, new_stock, operation)
+    VALUES (NEW.wine_id, OLD.stock, NEW.stock, TG_OP);
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER wine_stock_audit
+AFTER UPDATE OF stock ON wines
+FOR EACH ROW
+WHEN (OLD.stock IS DISTINCT FROM NEW.stock)
+EXECUTE FUNCTION audit_stock_change();
+
+UPDATE wines SET stock = stock - 5 WHERE wine_id = 1;
+SELECT * FROM inventory_audit ORDER BY audit_id;</code></pre><p>Expected audit record: wine 1, old stock 55, new stock 50, operation UPDATE. The WHEN condition prevents audit entries for unchanged stock. The audit record participates in the same transaction as the inventory update.</p>
+<h3>Example 4 — BEFORE UPDATE: enforce a business rule</h3><p>Suppose the winery requires approval before reducing stock by more than 24 bottles in one row update. For this demonstration, reject such changes entirely.</p><pre><code>CREATE OR REPLACE FUNCTION validate_stock_reduction()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.stock - NEW.stock &gt; 24 THEN
+        RAISE EXCEPTION 'Stock reduction exceeds 24 bottles';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER wine_stock_validation
+BEFORE UPDATE OF stock ON wines
+FOR EACH ROW
+EXECUTE FUNCTION validate_stock_reduction();
+
+-- Run separately: expected error.
+UPDATE wines SET stock = 10 WHERE wine_id = 1;</code></pre><p>The update fails and Merlot remains at 50 bottles. This rule limits individual row updates, not cumulative sales or total reductions across multiple rows. Use a CHECK constraint for simple rules such as nonnegative stock rather than duplicating it in a trigger.</p>
+<h3>Example 5 — Statement-level trigger</h3><pre><code>CREATE TABLE inventory_statement_log (
+    log_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    operation text NOT NULL,
+    logged_at timestamptz DEFAULT clock_timestamp()
+);
+
+CREATE FUNCTION log_inventory_statement()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO inventory_statement_log(operation) VALUES (TG_OP);
+    RETURN NULL;
+END;
+$$;
+
+CREATE TRIGGER inventory_statement_audit
+AFTER UPDATE ON wines
+FOR EACH STATEMENT
+EXECUTE FUNCTION log_inventory_statement();
+
+UPDATE wines SET stock = stock + 1;
+SELECT * FROM inventory_statement_log;</code></pre><p>Both wine rows change, but the statement log receives only one entry. The row-level inventory audit receives two additional entries.</p>
+<h2 id="events">Lesson 3: Database events and event triggers</h2><p>Regular triggers respond to data manipulation (DML). Event triggers respond to supported data definition (DDL) commands at database scope, such as CREATE TABLE, ALTER TABLE and DROP TABLE. They are not timers.</p><table><tr><th>Event</th><th>When it fires</th></tr><tr><td>ddl_command_start</td><td>Before a supported DDL command executes.</td></tr><tr><td>ddl_command_end</td><td>After a supported DDL command executes, before transaction commit.</td></tr><tr><td>sql_drop</td><td>When supported DDL drops database objects.</td></tr><tr><td>table_rewrite</td><td>Before certain DDL operations rewrite a table.</td></tr></table><h3>Example 6 — Log DDL commands</h3><aside>Instructor demonstration or optional student exercise: creating an event trigger requires PostgreSQL superuser privileges. Some managed environments prohibit this. Use an isolated practice database.</aside><pre><code>CREATE TABLE ddl_audit (
+    audit_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    command_tag text,
+    object_identity text,
+    logged_at timestamptz DEFAULT clock_timestamp()
+);
+
+CREATE FUNCTION log_ddl_changes()
+RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO public.ddl_audit(command_tag, object_identity)
+    SELECT command_tag, object_identity
+    FROM pg_event_trigger_ddl_commands();
+END;
+$$;
+
+CREATE EVENT TRIGGER track_table_ddl
+ON ddl_command_end
+WHEN TAG IN ('CREATE TABLE', 'ALTER TABLE')
+EXECUTE FUNCTION log_ddl_changes();
+
+CREATE TABLE event_demo (id integer);
+ALTER TABLE event_demo ADD COLUMN description text;
+SELECT * FROM ddl_audit;
+
+-- Remove the event trigger after the demonstration.
+DROP EVENT TRIGGER track_table_ddl;
+DROP TABLE event_demo;</code></pre><p>This example assumes the default public schema. The audit should include the CREATE TABLE and ALTER TABLE commands. Some DDL operations produce multiple object records. Event triggers do not cover every SQL command or shared objects such as roles.</p>
+<h2>Lesson 4: Scheduled events</h2><p>PostgreSQL does not provide a built-in MySQL-style CREATE EVENT scheduler. For time-based tasks, use an external scheduler, pgAgent or an extension such as pg_cron. A scheduled job runs because of a clock or calendar; a trigger runs because of a database operation.</p><pre><code>-- Optional: requires pg_cron installed and configured.
+-- Run in the database configured for pg_cron.
+CREATE EXTENSION IF NOT EXISTS pg_cron;
+
+SELECT cron.schedule(
+    'inventory-audit-cleanup',
+    '0 2 * * *',
+    $$DELETE FROM public.inventory_audit
+      WHERE changed_at &lt; now() - interval '365 days'$$
+);
+
+-- Remove the demonstration job when finished.
+SELECT cron.unschedule('inventory-audit-cleanup');</code></pre><p>The example schedules a daily 2 AM cleanup in the scheduler's configured time zone. Do not deploy audit deletion without an approved retention policy. Installation and scheduling permissions vary by environment. No scheduler installation is required for this module.</p>
+<h2 id="lab">Hands-on lab: Test and troubleshoot</h2><ol><li>Execute Examples 1–5 in pgAdmin. Run the expected failure in Example 4 separately, outside an explicit transaction, or roll back after the error.</li><li>Update Merlot's stock by subtracting two bottles. Verify the timestamp and audit entry.</li><li>Set stock to its existing value. Verify that no new row-level inventory audit entry appears, but the statement log grows.</li><li>Attempt to set stock to -1. Explain why the operation fails (one of the validation rules may fire before the CHECK constraint).</li><li>Run the transaction below and compare the stock and audit records before and after rollback.</li><li>Inspect trigger definitions using the catalog query below.</li></ol><pre><code>BEGIN;
+UPDATE wines SET stock = stock + 3 WHERE wine_id = 1;
+SELECT * FROM inventory_audit ORDER BY audit_id;
+ROLLBACK;
+SELECT * FROM wines;
+SELECT * FROM inventory_audit ORDER BY audit_id;
+
+SELECT tgname, pg_get_triggerdef(oid)
+FROM pg_trigger
+WHERE tgrelid = 'wines'::regclass
+  AND NOT tgisinternal;</code></pre><p><strong>Checkpoint:</strong> A rolled-back inventory update must not leave a committed audit record. Identity values may still have gaps because sequences are not rolled back.</p>
+<h2 id="assignment">Graded assignment — Automated winery order management</h2><p><strong>Suggested value: 100 points.</strong> Build a new set of tables and triggers in your practice database. Do not simply resubmit the lesson examples.</p><h3>Scenario</h3><p>The winery wants to automatically reduce available inventory when an order is placed and maintain a history of orders. For this assignment, orders are insert-only; handling cancellation, edits and returns is outside scope.</p><ol><li>Create <code>products</code> (product_id, product_name, stock), <code>wine_orders</code> (order_id, product_id, quantity, order_date), and <code>order_audit</code> (audit_id, order_id, product_id, quantity, operation, logged_at). Use appropriate data types, keys, foreign keys and positive quantity/nonnegative stock constraints. Insert at least three products.</li><li>Create a BEFORE INSERT row trigger on wine_orders that reduces product stock only when enough inventory exists. Use a conditional UPDATE with <code>WHERE product_id = NEW.product_id AND stock &gt;= NEW.quantity</code> and check <code>IF NOT FOUND</code> to raise an exception. Explicitly reject null or nonpositive quantities before the update. Return NEW.</li><li>Create an AFTER INSERT row trigger that records successful orders in order_audit.</li><li>Test a successful order, an order exceeding stock, a zero or negative quantity, a nonexistent product, and a multi-row insert containing one invalid order. Verify that failed operations leave stock, orders and audit records unchanged. Also test a valid multi-row insert and a transaction rollback.</li><li>Write a short explanation (150–250 words) of why you selected BEFORE and AFTER triggers, how transaction rollback protects consistency, and whether an event trigger or scheduled job would be appropriate for this scenario.</li></ol><h3>Submission requirements</h3><p>Submit one .sql file containing table definitions, functions, triggers and labeled test statements; include expected-error tests as comments or clearly separated statements. Submit a PDF or Word document with screenshots of successful and failed tests, final table contents and your written explanation. Use the due date posted in the LMS.</p><h3>Grading rubric</h3><table><tr><th>Criterion</th><th>Points</th></tr><tr><td>Table design, constraints and sample data</td><td>15</td></tr><tr><td>BEFORE trigger: correct, atomic inventory validation and reduction</td><td>30</td></tr><tr><td>AFTER trigger: accurate order audit</td><td>20</td></tr><tr><td>Test coverage, expected results and rollback evidence</td><td>25</td></tr><tr><td>Written explanation and readable SQL</td><td>10</td></tr><tr><th>Total</th><th>100</th></tr></table>
+<h2 id="discussion">Weekly discussion — Should business logic live in the database?</h2><p>Imagine a company has a web application, a mobile application and employees who occasionally update the database directly. The company needs to enforce inventory rules and track changes.</p><p>Would you implement these rules using PostgreSQL triggers, application code, or a combination of both? Explain your reasoning and discuss at least one advantage and one disadvantage of triggers. Provide a real-world example of a useful trigger, and identify whether it should be BEFORE or AFTER. Explain how a scheduled job differs from your example.</p><p><strong>Suggested participation:</strong> Initial post of 150–250 words and substantive replies to two classmates. Compare approaches rather than simply agreeing.</p>
+<h2>Best practices and module summary</h2><ul><li>Prefer declarative constraints for straightforward integrity rules.</li><li>Keep triggers focused and document their hidden side effects.</li><li>Test single-row, multi-row, invalid and rolled-back operations.</li><li>Avoid unintended recursive triggers and expensive per-row operations.</li><li>Use appropriate permissions and protect audit tables from unauthorized modification.</li><li>Remember that AFTER does not mean after commit; trigger work generally rolls back with the triggering transaction.</li></ul><p>Triggers automate responses to data changes, event triggers respond to supported schema changes, and scheduled jobs execute at specified times. Choosing the appropriate mechanism helps build reliable, maintainable databases.</p><footer><hr><p>Database Management • PostgreSQL and pgAdmin 4</p></footer></main></body></html>
